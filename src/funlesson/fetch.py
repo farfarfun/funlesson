@@ -2,13 +2,34 @@
 
 import http.client
 import os
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from .models import MediaInfo
 
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _MAX_HOPS = 5
+_COURSE_HOSTS = {
+    "bilibili.com",
+    "www.bilibili.com",
+    "m.bilibili.com",
+    "b23.tv",
+    "www.douyin.com",
+    "v.douyin.com",
+    "douyin.com",
+}
+
+
+def _validate_url(url: str) -> None:
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or parts.hostname not in _COURSE_HOSTS
+        or parts.username is not None
+        or parts.password is not None
+        or parts.port not in (None, 443)
+    ):
+        raise ValueError("Unsupported course URL")
 
 
 def _resolve_redirects(url: str) -> str:
@@ -23,46 +44,41 @@ def _resolve_redirects(url: str) -> str:
     current = url
     for _ in range(_MAX_HOPS):
         parts = urlsplit(current)
-        if parts.scheme not in ("http", "https"):
-            return url
-        conn_cls = (
-            http.client.HTTPSConnection
-            if parts.scheme == "https"
-            else http.client.HTTPConnection
-        )
+        _validate_url(current)
+        conn = http.client.HTTPSConnection(parts.netloc, timeout=10)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
         try:
-            conn = conn_cls(parts.netloc, timeout=10)
-            path = parts.path or "/"
-            if parts.query:
-                path += "?" + parts.query
             conn.request("HEAD", path, headers={"User-Agent": _UA, "Accept": "*/*"})
             resp = conn.getresponse()
-            resp.read()
+        finally:
             conn.close()
-        except Exception:
-            return url
 
         if resp.status not in _REDIRECT_CODES:
             return current
         location = resp.getheader("Location")
         if not location:
             return current
-        current = (
-            location
-            if urlsplit(location).netloc
-            else f"{parts.scheme}://{parts.netloc}{location}"
-        )
+        current = urljoin(current, location)
 
-    return current
+    raise ValueError("Too many course redirects")
 
 
 def download(url: str, out_dir: str) -> MediaInfo:
     import yt_dlp
 
-    url = _resolve_redirects(url)
+    _validate_url(url)
+    if urlsplit(url).hostname in {"b23.tv", "v.douyin.com"}:
+        url = _resolve_redirects(url)
     os.makedirs(out_dir, exist_ok=True)
     ydl_opts = {
         "format": "bestaudio/best",
+        "allowed_extractors": ["(?i)bilibili", "(?i)douyin"],
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 2,
+        "max_filesize": 250 * 1024 * 1024,
         "outtmpl": os.path.join(out_dir, "audio.%(ext)s"),
         "postprocessors": [
             {
